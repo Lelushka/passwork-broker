@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "passwork-broker"
+version = "0.1.0"
+description = "Dual-MCP broker for Passwork 7.8.2: blind secret execution for cloud agents and local ingest for Kilo Code"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "mcp>=1.2.0",
+    "passwork-python",
+    "keyring>=25.0.0",
+    "httpx>=0.27.0",
+    "cryptography>=42.0.0",
+    "truststore>=0.10.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.23.0",
+]
+
+[project.scripts]
+passwork-broker = "passwork_broker.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/Lelushka/passwork-broker"
+Repository = "https://github.com/Lelushka/passwork-broker"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
