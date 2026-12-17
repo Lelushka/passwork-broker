@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from collections import deque
 from typing import Any, Protocol
 
 from passwork_client.exceptions import PassworkError, PassworkResponseError
@@ -20,7 +21,35 @@ class PassworkAdapterProtocol(Protocol):
 
     def list_vaults(self) -> list[dict[str, Any]]: ...
 
-    def list_folders(self, vault_id: str) -> list[dict[str, Any]]: ...
+    def list_folders(
+        self,
+        vault_id: str,
+        parent_folder_id: str | None = None,
+        recursive: bool = True,
+    ) -> list[dict[str, Any]]: ...
+
+    def create_folder(
+        self,
+        vault_id: str,
+        name: str,
+        parent_folder_id: str | None = None,
+    ) -> dict[str, Any]: ...
+
+    def rename_folder(self, folder_id: str, name: str) -> dict[str, Any]: ...
+
+    def move_folder(
+        self,
+        folder_id: str,
+        target_vault_id: str | None = None,
+        target_parent_folder_id: str | None = None,
+    ) -> dict[str, Any]: ...
+
+    def move_item(
+        self,
+        item_id: str,
+        vault_id: str | None = None,
+        folder_id: str | None = None,
+    ) -> dict[str, Any]: ...
 
     def search_metadata(
         self,
@@ -230,6 +259,25 @@ def _normalize_customs(customs: list[dict[str, str]] | None) -> list[dict[str, s
     return normalized
 
 
+def _normalize_folder(
+    raw: dict[str, Any],
+    default_vault_id: str = "",
+    path: str | None = None,
+) -> dict[str, Any]:
+    parent_id = (
+        raw.get("parentFolderId") if "parentFolderId" in raw else raw.get("parentId")
+    )
+    folder: dict[str, Any] = {
+        "id": str(raw.get("id") or ""),
+        "name": str(raw.get("name") or ""),
+        "parent_id": parent_id,
+        "vault_id": str(raw.get("vaultId") or raw.get("vault_id") or default_vault_id),
+    }
+    if path is not None:
+        folder["path"] = path
+    return folder
+
+
 class PassworkAdapter:
     """Adapter around official passwork-python PassworkClient for Passwork 7.8.2."""
 
@@ -268,36 +316,100 @@ class PassworkAdapter:
         resp = self._client.call("GET", "/api/v1/vaults")
         self._sync_rotated_tokens()
         vaults = _extract_collection(resp, "vaults")
-        return [
-            {
-                "id": str(v.get("id") or ""),
-                "name": str(v.get("name") or ""),
-                "access": v.get("access"),
-            }
-            for v in vaults
-        ]
+        result: list[dict[str, Any]] = []
+        for v in vaults:
+            vault_id = str(v.get("id") or "")
+            access = v.get("access")
+            if access is None and vault_id:
+                try:
+                    detail = self._client.call("GET", f"/api/v1/vaults/{vault_id}")
+                    self._sync_rotated_tokens()
+                    if isinstance(detail, dict):
+                        dir_access = detail.get("directoryAccess")
+                        if isinstance(dir_access, dict):
+                            access = dir_access.get("access")
+                except (PassworkError, PassworkResponseError):
+                    pass
+            result.append(
+                {
+                    "id": vault_id,
+                    "name": str(v.get("name") or ""),
+                    "access": access,
+                }
+            )
+        return result
 
-    def list_folders(self, vault_id: str) -> list[dict[str, Any]]:
-        """List folders inside a vault."""
+    def _fetch_folder_level(
+        self, vault_id: str, parent_folder_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {"vaultId": vault_id}
+        if parent_folder_id is not None:
+            params["parentFolderId"] = parent_folder_id
         try:
-            resp = self._client.call("GET", "/api/v1/folders", {"vaultId": vault_id})
+            resp = self._client.call("GET", "/api/v1/folders", params)
         except PassworkResponseError:
+            if parent_folder_id is not None:
+                raise
             resp = self._client.call("GET", f"/api/v1/vaults/{vault_id}/folders")
         self._sync_rotated_tokens()
         folders = _extract_collection(resp, "folders")
-        result: list[dict[str, Any]] = []
+        filtered: list[dict[str, Any]] = []
         for f in folders:
             f_vault = f.get("vaultId")
             if f_vault and str(f_vault) != str(vault_id):
                 continue
-            result.append(
-                {
-                    "id": str(f.get("id") or ""),
-                    "name": str(f.get("name") or ""),
-                    "parent_id": f.get("parentId"),
-                    "vault_id": str(f_vault or vault_id),
-                }
-            )
+            filtered.append(f)
+        return filtered
+
+    def list_folders(
+        self,
+        vault_id: str,
+        parent_folder_id: str | None = None,
+        recursive: bool = True,
+    ) -> list[dict[str, Any]]:
+        """List folders inside a vault (recursively by default with path)."""
+        if not recursive:
+            raw_folders = self._fetch_folder_level(vault_id, parent_folder_id)
+            return [
+                _normalize_folder(
+                    f,
+                    default_vault_id=vault_id,
+                    path=str(f.get("name") or ""),
+                )
+                for f in raw_folders
+            ]
+
+        prefix = ""
+        if parent_folder_id is not None:
+            try:
+                parent_detail = self._client.call(
+                    "GET", f"/api/v1/folders/{parent_folder_id}"
+                )
+                self._sync_rotated_tokens()
+                if isinstance(parent_detail, dict) and parent_detail.get("name"):
+                    prefix = str(parent_detail["name"])
+            except (PassworkError, PassworkResponseError):
+                prefix = ""
+
+        result: list[dict[str, Any]] = []
+        visited: set[str] = set()
+        queue: deque[tuple[str | None, str]] = deque([(parent_folder_id, prefix)])
+
+        while queue:
+            cur_parent, cur_prefix = queue.popleft()
+            raw_folders = self._fetch_folder_level(vault_id, cur_parent)
+            for f in raw_folders:
+                fid = str(f.get("id") or "")
+                if not fid or fid in visited:
+                    continue
+                visited.add(fid)
+                fname = str(f.get("name") or "")
+                fpath = f"{cur_prefix} / {fname}" if cur_prefix else fname
+                result.append(
+                    _normalize_folder(f, default_vault_id=vault_id, path=fpath)
+                )
+                queue.append((fid, fpath))
+
         return result
 
     def search_metadata(
@@ -469,6 +581,159 @@ class PassworkAdapter:
             tags=tags,
             description=description,
         )
+
+    def create_folder(
+        self,
+        vault_id: str,
+        name: str,
+        parent_folder_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a folder inside a Passwork vault (optionally under a parent folder)."""
+        clean_vault_id = (vault_id or "").strip()
+        clean_name = (name or "").strip()
+        if not clean_vault_id:
+            raise ValueError("vault_id must not be empty.")
+        if not clean_name:
+            raise ValueError("Folder name must not be empty.")
+
+        payload: dict[str, Any] = {"vaultId": clean_vault_id, "name": clean_name}
+        clean_parent = parent_folder_id.strip() if parent_folder_id else None
+        if clean_parent:
+            payload["parentFolderId"] = clean_parent
+
+        resp = self._client.call("POST", "/api/v1/folders", payload)
+        self._sync_rotated_tokens()
+
+        folder_id = str(resp.get("id") or "") if isinstance(resp, dict) else ""
+        if isinstance(resp, dict) and "name" in resp:
+            return _normalize_folder(
+                resp,
+                default_vault_id=clean_vault_id,
+                path=str(resp.get("name") or clean_name),
+            )
+        if folder_id:
+            detail = self._client.call("GET", f"/api/v1/folders/{folder_id}")
+            self._sync_rotated_tokens()
+            if isinstance(detail, dict):
+                return _normalize_folder(
+                    detail,
+                    default_vault_id=clean_vault_id,
+                    path=str(detail.get("name") or clean_name),
+                )
+        return {
+            "id": folder_id,
+            "name": clean_name,
+            "parent_id": clean_parent,
+            "vault_id": clean_vault_id,
+        }
+
+    def rename_folder(self, folder_id: str, name: str) -> dict[str, Any]:
+        """Rename an existing Passwork folder."""
+        clean_folder_id = (folder_id or "").strip()
+        clean_name = (name or "").strip()
+        if not clean_folder_id:
+            raise ValueError("folder_id must not be empty.")
+        if not clean_name:
+            raise ValueError("Folder name must not be empty.")
+
+        self._client.call(
+            "POST", f"/api/v1/folders/{clean_folder_id}", {"name": clean_name}
+        )
+        self._sync_rotated_tokens()
+        detail = self._client.call("GET", f"/api/v1/folders/{clean_folder_id}")
+        self._sync_rotated_tokens()
+        if isinstance(detail, dict):
+            return _normalize_folder(detail)
+        return {"id": clean_folder_id, "name": clean_name, "parent_id": None, "vault_id": ""}
+
+    def move_folder(
+        self,
+        folder_id: str,
+        target_vault_id: str | None = None,
+        target_parent_folder_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Move a folder within a vault or across vaults (if encryption allows)."""
+        clean_folder_id = (folder_id or "").strip()
+        if not clean_folder_id:
+            raise ValueError("folder_id must not be empty.")
+
+        clean_parent = (
+            target_parent_folder_id.strip() if target_parent_folder_id else None
+        )
+        if clean_parent and clean_parent == clean_folder_id:
+            raise ValueError("Cannot move a folder into itself.")
+
+        current = self._client.call("GET", f"/api/v1/folders/{clean_folder_id}")
+        self._sync_rotated_tokens()
+        current_vault_id = (
+            str(current.get("vaultId") or "") if isinstance(current, dict) else ""
+        )
+        dest_vault_id = (target_vault_id or current_vault_id).strip()
+        if not dest_vault_id:
+            raise ValueError("target_vault_id could not be determined.")
+
+        if getattr(self._client, "is_encrypt", False) and dest_vault_id != current_vault_id:
+            raise ValueError(
+                "Moving folders across different vaults is not supported when client-side encryption is enabled."
+            )
+
+        payload: dict[str, Any] = {
+            "vaultId": dest_vault_id,
+            "parentFolderId": clean_parent,
+        }
+        try:
+            self._client.call("POST", f"/api/v1/folders/{clean_folder_id}/move", payload)
+        except PassworkResponseError:
+            if clean_parent is not None:
+                raise
+            self._client.call(
+                "POST",
+                f"/api/v1/folders/{clean_folder_id}/move",
+                {"vaultId": dest_vault_id},
+            )
+        self._sync_rotated_tokens()
+
+        detail = self._client.call("GET", f"/api/v1/folders/{clean_folder_id}")
+        self._sync_rotated_tokens()
+        if isinstance(detail, dict):
+            return _normalize_folder(detail, default_vault_id=dest_vault_id)
+        return {
+            "id": clean_folder_id,
+            "name": "",
+            "parent_id": clean_parent,
+            "vault_id": dest_vault_id,
+        }
+
+    def move_item(
+        self,
+        item_id: str,
+        vault_id: str | None = None,
+        folder_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Move an item to another folder or vault and return sanitized metadata."""
+        clean_item_id = (item_id or "").strip()
+        if not clean_item_id:
+            raise ValueError("item_id must not be empty.")
+
+        existing = self.get_raw_item(clean_item_id)
+        current_vault_id = str(existing.get("vaultId") or "")
+        dest_vault_id = (vault_id or current_vault_id).strip()
+        if not dest_vault_id:
+            raise ValueError("vault_id could not be determined.")
+
+        if getattr(self._client, "is_encrypt", False) and dest_vault_id != current_vault_id:
+            raise ValueError(
+                "Moving items across different vaults is not supported when client-side encryption is enabled."
+            )
+
+        clean_folder_id = folder_id.strip() if folder_id else None
+        payload: dict[str, Any] = {"vaultId": dest_vault_id}
+        if clean_folder_id is not None:
+            payload["folderId"] = clean_folder_id
+
+        self._client.call("POST", f"/api/v1/items/{clean_item_id}/move", payload)
+        self._sync_rotated_tokens()
+        return self.get_metadata(clean_item_id)
 
     def check_connection(self) -> dict[str, Any]:
         """Verify connection and credentials against Passwork API."""

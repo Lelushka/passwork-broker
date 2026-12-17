@@ -24,9 +24,9 @@ passwork-broker/
 ├── src/passwork_broker/
 │   ├── cli.py                # CLI-точка входа (setup, doctor, mcp-blind, mcp-ingest, run-mcp, proxy-mcp)
 │   ├── keystore.py           # Хранение bootstrap-токенов Passwork в Windows Credential Manager (DPAPI)
-│   ├── passwork_adapter.py   # Адаптер к Passwork API (поиск, метаданные, создание/обновление без удаления)
-│   ├── mcp_blind.py          # MCP-сервер для облачного агента (слепое выполнение и генерация секретов)
-│   ├── mcp_ingest.py         # MCP-сервер для локальной модели (приём и структурирование секретов)
+│   ├── passwork_adapter.py   # Адаптер к Passwork API (поиск, метаданные, папки, перемещение и обновление без удаления)
+│   ├── mcp_blind.py          # MCP-сервер для облачного агента (слепое выполнение, генерация и организация папок/записей)
+│   ├── mcp_ingest.py         # MCP-сервер для локальной модели (приём, структурирование и организация папок/записей)
 │   ├── mcp_wrappers.py       # Обёртки run-mcp (stdio) и proxy-mcp (Streamable HTTP)
 │   ├── guardrails.py         # Domain Binding, подстановка {{pw:...}} и захват новых секретов
 │   ├── redactor.py           # Авто-маскирование секретов (raw, Base64, URL, JSON, PEM)

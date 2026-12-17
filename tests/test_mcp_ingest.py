@@ -27,13 +27,76 @@ class FakeIngestAdapter:
 
     def __init__(self) -> None:
         self.items: dict[str, dict[str, Any]] = {}
+        self.folders: dict[str, list[dict[str, Any]]] = {
+            "v2": [{"id": "f10", "name": "Databases", "parent_id": None, "vault_id": "v2"}]
+        }
         self._seq = 1
 
     def list_vaults(self) -> list[dict[str, Any]]:
         return [{"id": "v2", "name": "AI-Inbox", "access": "write"}]
 
-    def list_folders(self, vault_id: str) -> list[dict[str, Any]]:
-        return [{"id": "f10", "name": "Databases", "parent_id": None, "vault_id": vault_id}]
+    def list_folders(
+        self,
+        vault_id: str,
+        parent_folder_id: str | None = None,
+        recursive: bool = True,
+    ) -> list[dict[str, Any]]:
+        folders = list(self.folders.get(vault_id, []))
+        if not recursive:
+            return [f for f in folders if f.get("parent_id") == parent_folder_id]
+        return folders
+
+    def create_folder(
+        self,
+        vault_id: str,
+        name: str,
+        parent_folder_id: str | None = None,
+    ) -> dict[str, Any]:
+        fid = f"f_{self._seq}"
+        self._seq += 1
+        folder = {
+            "id": fid,
+            "name": name,
+            "parent_id": parent_folder_id,
+            "vault_id": vault_id,
+        }
+        self.folders.setdefault(vault_id, []).append(folder)
+        return dict(folder)
+
+    def rename_folder(self, folder_id: str, name: str) -> dict[str, Any]:
+        for folders in self.folders.values():
+            for f in folders:
+                if f["id"] == folder_id:
+                    f["name"] = name
+                    return dict(f)
+        raise KeyError(folder_id)
+
+    def move_folder(
+        self,
+        folder_id: str,
+        target_vault_id: str | None = None,
+        target_parent_folder_id: str | None = None,
+    ) -> dict[str, Any]:
+        for folders in self.folders.values():
+            for f in folders:
+                if f["id"] == folder_id:
+                    if target_vault_id:
+                        f["vault_id"] = target_vault_id
+                    f["parent_id"] = target_parent_folder_id
+                    return dict(f)
+        raise KeyError(folder_id)
+
+    def move_item(
+        self,
+        item_id: str,
+        vault_id: str | None = None,
+        folder_id: str | None = None,
+    ) -> dict[str, Any]:
+        item = self.items[item_id]
+        if vault_id is not None:
+            item["vaultId"] = vault_id
+        item["folderId"] = folder_id
+        return sanitize_item_metadata(item)
 
     def search_metadata(
         self,
@@ -127,6 +190,10 @@ async def test_ingest_tools_save_update_and_configure_connection():
     assert tool_names == {
         "passwork_list_vaults",
         "passwork_list_folders",
+        "passwork_create_folder",
+        "passwork_rename_folder",
+        "passwork_move_folder",
+        "passwork_move_item",
         "passwork_search",
         "passwork_save_item",
         "passwork_update_item",
@@ -196,3 +263,35 @@ async def test_ingest_tools_save_update_and_configure_connection():
     assert updated["tags"] == ["postgres", "billing", "updated"]
     assert "PgNewPassword!99" not in json.dumps(updated)
     assert adapter.items["ing_1"]["password"] == "PgNewPassword!99"
+
+    # Folder lifecycle and move item
+    created_f = _parse_tool_json(
+        await mcp.call_tool(
+            "passwork_create_folder",
+            {"vault_id": "v2", "name": "Archive"},
+        )
+    )
+    renamed_f = _parse_tool_json(
+        await mcp.call_tool(
+            "passwork_rename_folder",
+            {"folder_id": created_f["id"], "name": "Postgres Archive"},
+        )
+    )
+    assert renamed_f["name"] == "Postgres Archive"
+
+    moved_f = _parse_tool_json(
+        await mcp.call_tool(
+            "passwork_move_folder",
+            {"folder_id": created_f["id"], "target_parent_folder_id": "f10"},
+        )
+    )
+    assert moved_f["parent_id"] == "f10"
+
+    moved_item = _parse_tool_json(
+        await mcp.call_tool(
+            "passwork_move_item",
+            {"item_id": "ing_1", "vault_id": "v2", "folder_id": created_f["id"]},
+        )
+    )
+    assert moved_item["folder_id"] == created_f["id"]
+    assert "PgNewPassword!99" not in json.dumps(moved_item)

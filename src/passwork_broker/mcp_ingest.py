@@ -30,7 +30,9 @@ def create_ingest_mcp(
             "- Store API tokens, PATs, passwords, private keys, and full auth headers in "
             "'password' (never put tokens into 'login').\n"
             "- Reserve 'login' for usernames/emails (so {{pw:<id>:basic_auth}} works cleanly).\n"
-            "- Always populate 'url' (or 'allow-host:<host>' tags) for Domain Binding."
+            "- Always populate 'url' (or 'allow-host:<host>' tags) for Domain Binding.\n"
+            "- You can organize folders (create, rename, move) and move items between folders; "
+            "deleting folders or items is strictly disallowed."
         ),
     )
 
@@ -41,10 +43,62 @@ def create_ingest_mcp(
         return {"vaults": vaults, "count": len(vaults)}
 
     @mcp.tool()
-    def passwork_list_folders(vault_id: str) -> dict[str, Any]:
-        """List folders inside a Passwork vault."""
-        folders = get_adapter().list_folders(vault_id)
+    def passwork_list_folders(
+        vault_id: str,
+        parent_folder_id: str | None = None,
+        recursive: bool = True,
+    ) -> dict[str, Any]:
+        """List folders inside a Passwork vault (recursively by default)."""
+        folders = get_adapter().list_folders(
+            vault_id=vault_id,
+            parent_folder_id=parent_folder_id,
+            recursive=recursive,
+        )
         return {"folders": folders, "count": len(folders)}
+
+    @mcp.tool()
+    def passwork_create_folder(
+        vault_id: str,
+        name: str,
+        parent_folder_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a new folder inside a Passwork vault (optionally nested under parent_folder_id)."""
+        return get_adapter().create_folder(
+            vault_id=vault_id,
+            name=name,
+            parent_folder_id=parent_folder_id,
+        )
+
+    @mcp.tool()
+    def passwork_rename_folder(folder_id: str, name: str) -> dict[str, Any]:
+        """Rename an existing Passwork folder."""
+        return get_adapter().rename_folder(folder_id=folder_id, name=name)
+
+    @mcp.tool()
+    def passwork_move_folder(
+        folder_id: str,
+        target_vault_id: str | None = None,
+        target_parent_folder_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Move a Passwork folder to another parent folder or vault."""
+        return get_adapter().move_folder(
+            folder_id=folder_id,
+            target_vault_id=target_vault_id,
+            target_parent_folder_id=target_parent_folder_id,
+        )
+
+    @mcp.tool()
+    def passwork_move_item(
+        item_id: str,
+        vault_id: str | None = None,
+        folder_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Move a Passwork item into a target folder or vault root (returns sanitized metadata)."""
+        return get_adapter().move_item(
+            item_id=item_id,
+            vault_id=vault_id,
+            folder_id=folder_id,
+        )
 
     @mcp.tool()
     def passwork_search(

@@ -1,4 +1,4 @@
-"""Integration tests for passwork-blind MCP server (8 tools, zero secret leaks)."""
+"""Integration tests for passwork-blind MCP server (12 tools, zero secret leaks)."""
 
 from __future__ import annotations
 
@@ -61,8 +61,98 @@ class FakePassworkAdapter:
     def list_vaults(self) -> list[dict[str, Any]]:
         return list(self.vaults)
 
-    def list_folders(self, vault_id: str) -> list[dict[str, Any]]:
-        return list(self.folders.get(vault_id, []))
+    def list_folders(
+        self,
+        vault_id: str,
+        parent_folder_id: str | None = None,
+        recursive: bool = True,
+    ) -> list[dict[str, Any]]:
+        all_folders = list(self.folders.get(vault_id, []))
+        by_id = {f["id"]: f for f in all_folders}
+
+        def _build_path(folder: dict[str, Any]) -> str:
+            parts = [folder["name"]]
+            cur_parent = folder.get("parent_id")
+            while cur_parent and cur_parent in by_id:
+                parent_obj = by_id[cur_parent]
+                parts.append(parent_obj["name"])
+                cur_parent = parent_obj.get("parent_id")
+            return " / ".join(reversed(parts))
+
+        if not recursive:
+            return [
+                {**f, "path": f["name"]}
+                for f in all_folders
+                if f.get("parent_id") == parent_folder_id
+            ]
+
+        if parent_folder_id is None:
+            return [{**f, "path": _build_path(f)} for f in all_folders]
+
+        descendants: list[dict[str, Any]] = []
+        queue = [parent_folder_id]
+        while queue:
+            cur = queue.pop(0)
+            for f in all_folders:
+                if f.get("parent_id") == cur:
+                    descendants.append({**f, "path": _build_path(f)})
+                    queue.append(f["id"])
+        return descendants
+
+    def create_folder(
+        self,
+        vault_id: str,
+        name: str,
+        parent_folder_id: str | None = None,
+    ) -> dict[str, Any]:
+        fid = f"fld_{self._seq}"
+        self._seq += 1
+        folder = {
+            "id": fid,
+            "name": name,
+            "parent_id": parent_folder_id,
+            "vault_id": vault_id,
+        }
+        self.folders.setdefault(vault_id, []).append(folder)
+        return {**folder, "path": name}
+
+    def rename_folder(self, folder_id: str, name: str) -> dict[str, Any]:
+        for vault_folders in self.folders.values():
+            for folder in vault_folders:
+                if folder["id"] == folder_id:
+                    folder["name"] = name
+                    return dict(folder)
+        raise KeyError(folder_id)
+
+    def move_folder(
+        self,
+        folder_id: str,
+        target_vault_id: str | None = None,
+        target_parent_folder_id: str | None = None,
+    ) -> dict[str, Any]:
+        for src_vault, vault_folders in self.folders.items():
+            for idx, folder in enumerate(vault_folders):
+                if folder["id"] == folder_id:
+                    dest_vault = target_vault_id or src_vault
+                    folder["parent_id"] = target_parent_folder_id
+                    if dest_vault != src_vault:
+                        vault_folders.pop(idx)
+                        folder["vault_id"] = dest_vault
+                        self.folders.setdefault(dest_vault, []).append(folder)
+                    return dict(folder)
+        raise KeyError(folder_id)
+
+    def move_item(
+        self,
+        item_id: str,
+        vault_id: str | None = None,
+        folder_id: str | None = None,
+    ) -> dict[str, Any]:
+        item = self.items[item_id]
+        if vault_id is not None:
+            item["vaultId"] = vault_id
+        item["folderId"] = folder_id
+        return sanitize_item_metadata(item)
 
     def search_metadata(
         self,
@@ -200,6 +290,10 @@ async def test_blind_tool_surface_and_no_secret_leak():
     assert tool_names == {
         "passwork_list_vaults",
         "passwork_list_folders",
+        "passwork_create_folder",
+        "passwork_rename_folder",
+        "passwork_move_folder",
+        "passwork_move_item",
         "passwork_search",
         "passwork_get_metadata",
         "http_request_with_secret",
@@ -495,3 +589,69 @@ async def test_exec_with_secret_scrubs_computed_basic_pair_and_decodes_non_utf8(
     assert "CP866=" in res["stdout"]
     if sys.platform == "win32":
         assert "CP866=Привет" in res["stdout"]
+
+
+@pytest.mark.asyncio
+async def test_blind_folder_management_and_move_item_no_secret_leak():
+    adapter = FakePassworkAdapter()
+    mcp = create_blind_mcp(adapter_factory=lambda: adapter)
+
+    root_folder = _parse_tool_json(
+        await mcp.call_tool(
+            "passwork_create_folder",
+            {"vault_id": "v1", "name": "Engineering"},
+        )
+    )
+    assert root_folder["name"] == "Engineering"
+    assert root_folder["parent_id"] is None
+
+    sub_folder = _parse_tool_json(
+        await mcp.call_tool(
+            "passwork_create_folder",
+            {
+                "vault_id": "v1",
+                "name": "Git",
+                "parent_folder_id": root_folder["id"],
+            },
+        )
+    )
+    assert sub_folder["parent_id"] == root_folder["id"]
+
+    rec_folders = _parse_tool_json(
+        await mcp.call_tool("passwork_list_folders", {"vault_id": "v1", "recursive": True})
+    )
+    paths = {f["path"] for f in rec_folders["folders"]}
+    assert "Engineering / Git" in paths
+
+    flat_folders = _parse_tool_json(
+        await mcp.call_tool("passwork_list_folders", {"vault_id": "v1", "recursive": False})
+    )
+    assert all(f["parent_id"] is None for f in flat_folders["folders"])
+
+    renamed = _parse_tool_json(
+        await mcp.call_tool(
+            "passwork_rename_folder",
+            {"folder_id": sub_folder["id"], "name": "Git Repos"},
+        )
+    )
+    assert renamed["name"] == "Git Repos"
+
+    moved_folder = _parse_tool_json(
+        await mcp.call_tool(
+            "passwork_move_folder",
+            {"folder_id": sub_folder["id"], "target_parent_folder_id": None},
+        )
+    )
+    assert moved_folder["parent_id"] is None
+
+    moved_item = _parse_tool_json(
+        await mcp.call_tool(
+            "passwork_move_item",
+            {"item_id": "item_gitlab", "vault_id": "v1", "folder_id": sub_folder["id"]},
+        )
+    )
+    assert moved_item["folder_id"] == sub_folder["id"]
+    serialized = json.dumps(moved_item)
+    assert "glpat-SecretValue+123=" not in serialized
+    assert "svc_gitlab" not in serialized
+    assert "org-CustomSecret!99" not in serialized
