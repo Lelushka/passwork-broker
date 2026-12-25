@@ -584,12 +584,33 @@ async def test_exec_with_secret_scrubs_computed_basic_pair_and_decodes_non_utf8(
     adapter = FakePassworkAdapter()
     mcp = create_blind_mcp(adapter_factory=lambda: adapter)
 
+    sample = "Привет"
+    if sys.platform == "win32":
+        sample_bytes: bytes | None = None
+        for candidate in ("Привет", "café"):
+            try:
+                encoded = candidate.encode("oem")
+            except UnicodeEncodeError:
+                continue
+            try:
+                encoded.decode("utf-8")
+            except UnicodeDecodeError:
+                sample = candidate
+                sample_bytes = encoded
+                break
+        if sample_bytes is None:
+            sample = ""
+            sample_bytes = b"\xff\xfe"
+    else:
+        sample_bytes = sample.encode("cp866")
+
     py_code = (
         "import base64, os, sys; "
         "pair = os.environ['U'] + ':' + os.environ['P']; "
         "b64 = base64.b64encode(pair.encode()).decode(); "
-        "print('AUTH=Basic ' + b64); "
-        "sys.stdout.buffer.write(b'CP866=' + 'Привет'.encode('cp866') + b'\\n')"
+        "print('AUTH=Basic ' + b64, flush=True); "
+        f"sys.stdout.buffer.write(b'OEM=' + {sample_bytes!r} + b'\\n'); "
+        "sys.stdout.buffer.flush()"
     )
     res = _parse_tool_json(
         await mcp.call_tool(
@@ -609,9 +630,9 @@ async def test_exec_with_secret_scrubs_computed_basic_pair_and_decodes_non_utf8(
     assert "capture" not in res
     assert expected_b64 not in res["stdout"]
     assert "AUTH=[REDACTED]" in res["stdout"]
-    assert "CP866=" in res["stdout"]
-    if sys.platform == "win32":
-        assert "CP866=Привет" in res["stdout"]
+    assert "OEM=" in res["stdout"]
+    if sys.platform == "win32" and sample:
+        assert f"OEM={sample}" in res["stdout"]
 
 
 @pytest.mark.asyncio
