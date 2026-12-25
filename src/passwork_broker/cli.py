@@ -7,13 +7,17 @@ import getpass
 import json
 import logging
 import sys
+import urllib.parse
 
-from passwork_broker import keystore
+from passwork_broker import __version__, keystore
+from passwork_broker.ingest_policy import _is_valid_hostname
 from passwork_broker.keystore import PassworkConfig
 from passwork_broker.mcp_blind import create_blind_mcp
+from passwork_broker.mcp_common import register_bootstrap_secrets
 from passwork_broker.mcp_ingest import create_ingest_mcp
 from passwork_broker.mcp_wrappers import proxy_http_mcp, run_stdio_mcp
 from passwork_broker.passwork_adapter import PassworkAdapter
+from passwork_broker.redactor import SecretRedactor
 from passwork_broker.tls import ensure_system_ca
 
 
@@ -27,10 +31,36 @@ def _configure_stderr_logging() -> None:
     )
 
 
+def _is_valid_passwork_host(host: str) -> bool:
+    clean = (host or "").strip()
+    if not clean or any(ch.isspace() for ch in clean):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(clean)
+        _ = parsed.port
+    except ValueError:
+        return False
+    return (
+        parsed.scheme.lower() in ("http", "https")
+        and parsed.username is None
+        and parsed.password is None
+        and _is_valid_hostname(parsed.hostname or "")
+    )
+
+
 def _cmd_setup() -> int:
-    print("Passwork Broker setup (tokens are stored in Windows Credential Manager)")
-    host = input("Passwork URL (e.g. https://company.passwork.cloud): ").strip()
+    print(
+        "Passwork Broker setup (tokens are stored in the OS keyring: "
+        "Windows Credential Manager, macOS Keychain, or Linux Secret Service)"
+    )
+    host = input("Passwork URL (e.g. https://passwork.example.com): ").strip()
+    if not _is_valid_passwork_host(host):
+        print("Error: Passwork URL must be a valid http:// or https:// URL without embedded credentials.", file=sys.stderr)
+        return 2
     access_token = getpass.getpass("Access Token (hidden): ").strip()
+    if not access_token:
+        print("Error: Access Token must not be empty.", file=sys.stderr)
+        return 2
     refresh_token = getpass.getpass("Refresh Token (optional, Enter to skip): ").strip()
     master_key = getpass.getpass("Master Key (optional, Enter to skip): ").strip()
 
@@ -42,7 +72,7 @@ def _cmd_setup() -> int:
             master_key=master_key or None,
         )
     )
-    print("Saved credentials to Windows Credential Manager.")
+    print("Saved credentials to the OS keyring.")
     return _cmd_doctor()
 
 
@@ -52,16 +82,28 @@ def _cmd_doctor() -> int:
     if not status["configured"]:
         result["connection"] = {
             "ok": False,
-            "reason": "Not configured. Run 'passwork-broker setup' or configure via Kilo Code.",
+            "reason": "Not configured. Run 'passwork-broker setup' or call 'passwork_configure_connection' via mcp-ingest.",
         }
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
 
+    redactor = SecretRedactor()
+    cfg = keystore.load_config()
+    if cfg is not None:
+        redactor.register(cfg.access_token)
+        redactor.register(cfg.refresh_token)
+        redactor.register(cfg.master_key)
+
+    adapter: PassworkAdapter | None = None
     try:
-        adapter = PassworkAdapter.from_keystore()
+        adapter = PassworkAdapter(cfg) if cfg is not None else PassworkAdapter.from_keystore()
+        register_bootstrap_secrets(redactor, adapter=adapter, keystore_module=keystore)
         conn = adapter.check_connection()
+        register_bootstrap_secrets(redactor, adapter=adapter, keystore_module=keystore)
+        conn = redactor.scrub_obj(conn)
     except Exception as exc:
-        conn = {"ok": False, "error": str(exc)}
+        register_bootstrap_secrets(redactor, adapter=adapter, keystore_module=keystore)
+        conn = {"ok": False, "error": redactor.scrub(str(exc))}
     result["connection"] = conn
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if conn.get("ok") else 1
@@ -73,9 +115,14 @@ def main(argv: list[str] | None = None) -> int:
         prog="passwork-broker",
         description="Dual-MCP broker for Passwork 7.8.2",
     )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("mcp-blind", help="Run blind MCP server over stdio (for Antigravity)")
-    sub.add_parser("mcp-ingest", help="Run ingest MCP server over stdio (for Kilo Code)")
+    sub.add_parser("mcp-blind", help="Run blind MCP server over stdio (zero raw secret exposure, for any MCP host)")
+    sub.add_parser("mcp-ingest", help="Run ingest MCP server over stdio (validated credential ingest, for any MCP host)")
 
     run_p = sub.add_parser(
         "run-mcp",
@@ -128,8 +175,8 @@ def main(argv: list[str] | None = None) -> int:
         help="HTTP request timeout in seconds (default: 60.0)",
     )
 
-    sub.add_parser("setup", help="Interactively store Passwork tokens in Windows Credential Manager")
-    sub.add_parser("doctor", help="Check Windows Credential Manager & Passwork connectivity")
+    sub.add_parser("setup", help="Interactively store Passwork tokens in the OS keyring")
+    sub.add_parser("doctor", help="Check OS keyring & Passwork connectivity")
 
     args = parser.parse_args(argv)
 

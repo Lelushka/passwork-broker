@@ -137,7 +137,7 @@ def test_proxy_http_mcp_basic_session_sse_and_redaction():
     stderr_buf = io.StringIO()
 
     rc = proxy_http_mcp(
-        url="https://gitlab.company.ru/mcp",
+        url="https://gitlab.example.com/mcp",
         item_id="item_gitlab",
         auth_mode="basic",
         adapter_factory=lambda: adapter,
@@ -180,7 +180,7 @@ def test_proxy_http_mcp_bearer_and_domain_binding_block():
     stdout_buf = io.StringIO()
     stderr_buf = io.StringIO()
     rc = proxy_http_mcp(
-        url="https://sub.gitlab.company.ru/mcp",
+        url="https://sub.gitlab.example.com/mcp",
         item_id="item_gitlab",
         auth_mode="bearer",
         header_name="X-Token",
@@ -208,3 +208,150 @@ def test_proxy_http_mcp_bearer_and_domain_binding_block():
     assert rc_blocked == 1
     assert "Domain binding blocked" in stderr_buf.getvalue()
     assert "glpat-SecretValue+123=" not in stderr_buf.getvalue()
+
+
+def test_proxy_http_mcp_scrubs_secret_crossing_500_char_error_boundary():
+    adapter = FakePassworkAdapter()
+    secret = adapter.items["item_gitlab"]["password"]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        # Place secret across character index 495..517 so slicing before scrub would leak half of it
+        return httpx.Response(500, text=("E" * 495) + secret + "TAIL")
+
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    rc = proxy_http_mcp(
+        url="https://gitlab.example.com/mcp",
+        item_id="item_gitlab",
+        auth_mode="bearer",
+        adapter_factory=lambda: adapter,
+        http_transport=httpx.MockTransport(handler),
+        stdin=io.StringIO('{"jsonrpc":"2.0","id":1,"method":"ping"}\n'),
+        stdout=stdout_buf,
+        stderr=stderr_buf,
+    )
+    assert rc == 0
+    combined = stdout_buf.getvalue() + stderr_buf.getvalue()
+    assert "glpat-" not in combined
+    assert "SecretValue" not in combined
+    assert "[REDA" in combined or "[REDACTED]" in combined
+
+
+def test_proxy_http_mcp_emits_jsonrpc_error_on_non_json_and_empty_sse():
+    adapter = FakePassworkAdapter()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if body["id"] == 1:
+            return httpx.Response(
+                200,
+                text="<html>SSO Login Required</html>",
+                headers={"Content-Type": "text/html"},
+            )
+        return httpx.Response(
+            200,
+            text=": keep-alive\n\n",
+            headers={"Content-Type": "text/event-stream"},
+        )
+
+    stdin_buf = io.StringIO(
+        '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n'
+        '{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n'
+    )
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+
+    rc = proxy_http_mcp(
+        url="https://gitlab.example.com/mcp",
+        item_id="item_gitlab",
+        auth_mode="bearer",
+        adapter_factory=lambda: adapter,
+        http_transport=httpx.MockTransport(handler),
+        stdin=stdin_buf,
+        stdout=stdout_buf,
+        stderr=stderr_buf,
+    )
+    assert rc == 0
+    lines = [json.loads(line) for line in stdout_buf.getvalue().splitlines() if line.strip()]
+    assert len(lines) == 2
+    assert lines[0]["id"] == 1 and lines[0]["error"]["code"] == -32000
+    assert "non-JSON" in lines[0]["error"]["message"]
+    assert lines[1]["id"] == 2 and lines[1]["error"]["code"] == -32000
+    assert "empty SSE" in lines[1]["error"]["message"]
+
+
+def test_proxy_http_mcp_rejects_invalid_item_id_or_field():
+    adapter = FakePassworkAdapter()
+    stderr_buf = io.StringIO()
+    rc_bad_id = proxy_http_mcp(
+        url="https://gitlab.example.com/mcp",
+        item_id="bad id with spaces",
+        auth_mode="bearer",
+        adapter_factory=lambda: adapter,
+        stdin=io.StringIO('{"jsonrpc":"2.0","id":1,"method":"ping"}\n'),
+        stdout=io.StringIO(),
+        stderr=stderr_buf,
+    )
+    assert rc_bad_id == 2
+    assert "Invalid --item-id or --field" in stderr_buf.getvalue()
+
+    stderr_buf2 = io.StringIO()
+    rc_bad_field = proxy_http_mcp(
+        url="https://gitlab.example.com/mcp",
+        item_id="item_gitlab",
+        auth_mode="header",
+        field="bad field!",
+        adapter_factory=lambda: adapter,
+        stdin=io.StringIO('{"jsonrpc":"2.0","id":1,"method":"ping"}\n'),
+        stdout=io.StringIO(),
+        stderr=stderr_buf2,
+    )
+    assert rc_bad_field == 2
+    assert "Invalid --item-id or --field" in stderr_buf2.getvalue()
+
+
+def test_wrappers_scrub_bootstrap_tokens_on_from_keystore_failure(monkeypatch):
+    from passwork_broker import keystore
+    from passwork_broker.keystore import PassworkConfig
+    from passwork_broker.passwork_adapter import PassworkAdapter
+
+    acc = "pw_wrap_access_SECRET_111"
+    ref = "pw_wrap_refresh_SECRET_222"
+    mk = "pw_wrap_master_SECRET_333"
+    cfg = PassworkConfig(
+        host="https://passwork.example.com",
+        access_token=acc,
+        refresh_token=ref,
+        master_key=mk,
+    )
+    monkeypatch.setattr(keystore, "load_config", lambda: cfg)
+
+    def _failing_from_keystore() -> PassworkAdapter:
+        raise RuntimeError(f"Keystore init failed access={acc} refresh={ref} master={mk}")
+
+    monkeypatch.setattr(PassworkAdapter, "from_keystore", staticmethod(_failing_from_keystore))
+
+    err_stdio = io.StringIO()
+    rc_stdio = run_stdio_mcp(
+        [sys.executable, "-c", "pass"],
+        env_secrets=["TOK=item_gitlab:password"],
+        stderr=err_stdio,
+    )
+    assert rc_stdio == 1
+    out_stdio = err_stdio.getvalue()
+    assert acc not in out_stdio and ref not in out_stdio and mk not in out_stdio
+    assert "[REDACTED]" in out_stdio
+
+    err_proxy = io.StringIO()
+    rc_proxy = proxy_http_mcp(
+        url="https://gitlab.example.com/mcp",
+        item_id="item_gitlab",
+        auth_mode="bearer",
+        stdin=io.StringIO(),
+        stdout=io.StringIO(),
+        stderr=err_proxy,
+    )
+    assert rc_proxy == 1
+    out_proxy = err_proxy.getvalue()
+    assert acc not in out_proxy and ref not in out_proxy and mk not in out_proxy
+    assert "[REDACTED]" in out_proxy

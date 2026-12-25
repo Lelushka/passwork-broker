@@ -8,12 +8,15 @@ import os
 import subprocess
 import sys
 import threading
-from typing import Any, Callable, TextIO
+from collections.abc import Callable
+from typing import Any, TextIO
 
 import httpx
 
+from passwork_broker import keystore
 from passwork_broker.guardrails import PLACEHOLDER_RE, validate_http_target
 from passwork_broker.mcp_blind import _decode_subprocess_output
+from passwork_broker.mcp_common import register_bootstrap_secrets
 from passwork_broker.passwork_adapter import PassworkAdapter
 from passwork_broker.redactor import SecretRedactor
 from passwork_broker.tls import build_ssl_context, ensure_system_ca
@@ -131,6 +134,8 @@ def run_stdio_mcp(
         env[key] = value
 
     redactor = SecretRedactor()
+    effective_ks = keystore if adapter_factory is None else None
+    adapter: Any = None
     if env_secrets:
         try:
             templates: dict[str, str] = {}
@@ -140,10 +145,13 @@ def run_stdio_mcp(
 
             get_adapter = adapter_factory or PassworkAdapter.from_keystore
             adapter = get_adapter()
+            register_bootstrap_secrets(redactor, adapter=adapter, keystore_module=effective_ks)
             resolved, _ = adapter.resolve_placeholders(templates, redactor)
+            register_bootstrap_secrets(redactor, adapter=adapter, keystore_module=effective_ks)
             for var_name, val in resolved.items():
                 env[var_name] = str(val)
         except Exception as exc:
+            register_bootstrap_secrets(redactor, adapter=adapter, keystore_module=effective_ks)
             err_stream.write(f"Failed to load secrets from Passwork: {redactor.scrub(str(exc))}\n")
             return 1
 
@@ -265,23 +273,39 @@ def proxy_http_mcp(
     out_stream = stdout if stdout is not None else sys.stdout
     err_stream = stderr if stderr is not None else sys.stderr
 
+    clean_item_id = (item_id or "").strip()
+    clean_field = (field or "").strip()
     if auth_mode == "basic":
-        template = f"{{{{pw:{item_id}:basic_auth}}}}"
+        placeholder = f"{{{{pw:{clean_item_id}:basic_auth}}}}"
+        template = placeholder
     elif auth_mode == "header":
-        template = f"{{{{pw:{item_id}:{field}}}}}"
+        placeholder = f"{{{{pw:{clean_item_id}:{clean_field}}}}}"
+        template = placeholder
     elif auth_mode == "bearer":
-        template = f"Bearer {{{{pw:{item_id}:{field}}}}}"
+        placeholder = f"{{{{pw:{clean_item_id}:{clean_field}}}}}"
+        template = f"Bearer {placeholder}"
     else:
         err_stream.write(f"Unsupported auth_mode: {auth_mode}\n")
         return 2
 
+    if not PLACEHOLDER_RE.fullmatch(placeholder):
+        err_stream.write(
+            f"Invalid --item-id or --field for proxy-mcp: {clean_item_id!r}:{clean_field!r}\n"
+        )
+        return 2
+
     redactor = SecretRedactor()
+    effective_ks = keystore if adapter_factory is None else None
+    adapter: Any = None
     try:
         get_adapter = adapter_factory or PassworkAdapter.from_keystore
         adapter = get_adapter()
+        register_bootstrap_secrets(redactor, adapter=adapter, keystore_module=effective_ks)
         resolved_header, referenced_items = adapter.resolve_placeholders(template, redactor)
+        register_bootstrap_secrets(redactor, adapter=adapter, keystore_module=effective_ks)
         validate_http_target(url, referenced_items)
     except Exception as exc:
+        register_bootstrap_secrets(redactor, adapter=adapter, keystore_module=effective_ks)
         err_stream.write(
             f"Failed to load credentials from Passwork: {redactor.scrub(str(exc))}\n"
         )
@@ -347,7 +371,7 @@ def proxy_http_mcp(
                 continue
 
             if resp.status_code >= 400:
-                detail = redactor.scrub(resp.text[:500])
+                detail = redactor.scrub(resp.text)[:500]
                 err_stream.write(f"HTTP {resp.status_code}: {detail}\n")
                 if req_id is not None:
                     _write_json_line(
@@ -366,7 +390,24 @@ def proxy_http_mcp(
 
             content_type = (resp.headers.get("content-type") or "").lower()
             if "text/event-stream" in content_type:
-                for event_obj in _parse_sse_events(resp.text):
+                events = _parse_sse_events(resp.text)
+                if not events and req_id is not None:
+                    detail = redactor.scrub(resp.text)[:300]
+                    err_stream.write(f"Empty SSE response for request {req_id}\n")
+                    _write_json_line(
+                        out_stream,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32000,
+                                "message": f"Remote MCP returned empty SSE stream: {detail}",
+                            },
+                        },
+                        redactor,
+                    )
+                    continue
+                for event_obj in events:
                     protocol_version = _maybe_update_protocol_version(
                         msg, event_obj, protocol_version
                     )
@@ -375,9 +416,21 @@ def proxy_http_mcp(
                 try:
                     resp_obj = resp.json()
                 except Exception as exc:
-                    err_stream.write(
-                        f"Failed to parse JSON response: {redactor.scrub(str(exc))}\n"
-                    )
+                    err_msg = redactor.scrub(str(exc))
+                    err_stream.write(f"Failed to parse JSON response: {err_msg}\n")
+                    if req_id is not None:
+                        _write_json_line(
+                            out_stream,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": {
+                                    "code": -32000,
+                                    "message": f"Remote MCP returned non-JSON response: {err_msg}",
+                                },
+                            },
+                            redactor,
+                        )
                     continue
                 protocol_version = _maybe_update_protocol_version(
                     msg, resp_obj, protocol_version

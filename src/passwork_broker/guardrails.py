@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import urllib.parse
 from typing import Any
@@ -17,6 +18,28 @@ class DomainBindingError(ValueError):
     """Raised when an HTTP request tries to send a secret to an unauthorized host."""
 
 
+def _is_ip_address(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def _normalize_hostname(host: str) -> str | None:
+    clean = host.strip().lower().rstrip(".")
+    if not clean:
+        return None
+    if _is_ip_address(clean):
+        return clean
+    if not clean.isascii():
+        try:
+            clean = clean.encode("idna").decode("ascii").lower()
+        except UnicodeError:
+            return None
+    return clean
+
+
 def _extract_host(url_str: str) -> str | None:
     if not url_str or not isinstance(url_str, str):
         return None
@@ -25,10 +48,13 @@ def _extract_host(url_str: str) -> str | None:
         return None
     if "://" not in candidate:
         candidate = f"https://{candidate}"
-    parsed = urllib.parse.urlsplit(candidate)
+    try:
+        parsed = urllib.parse.urlsplit(candidate)
+    except ValueError:
+        return None
     if not parsed.hostname:
         return None
-    return parsed.hostname.lower().rstrip(".")
+    return _normalize_hostname(parsed.hostname)
 
 
 def get_allowed_hosts(item_meta: dict[str, Any]) -> set[str]:
@@ -55,13 +81,18 @@ def validate_http_target(
     target_url: str, referenced_items: list[dict[str, Any]]
 ) -> None:
     """Validate scheme and enforce domain binding for referenced Passwork items."""
-    parsed = urllib.parse.urlsplit(target_url.strip())
+    try:
+        parsed = urllib.parse.urlsplit(target_url.strip())
+        _ = parsed.port
+    except ValueError as exc:
+        raise DomainBindingError(f"Invalid target URL: {exc}") from exc
+
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https"):
         raise DomainBindingError(
             f"Unsupported URL scheme '{parsed.scheme}'. Only http and https are allowed."
         )
-    target_host = parsed.hostname.lower().rstrip(".") if parsed.hostname else None
+    target_host = _normalize_hostname(parsed.hostname) if parsed.hostname else None
     if not target_host:
         raise DomainBindingError("Target URL must include a valid hostname.")
 
@@ -70,7 +101,8 @@ def validate_http_target(
         if not allowed:
             continue
         if any(
-            target_host == host or target_host.endswith(f".{host}")
+            target_host == host
+            or (not _is_ip_address(host) and target_host.endswith(f".{host}"))
             for host in allowed
         ):
             continue
@@ -173,6 +205,8 @@ def apply_capture(
     if not extracted:
         return {"captured": False, "reason": "Pattern did not match"}
 
+    # Register BEFORE create_item so any error raised by Passwork never echoes the captured secret
+    redactor.register(extracted)
     created = adapter.create_item(
         vault_id=str(vault_id),
         name=str(name),

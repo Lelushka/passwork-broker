@@ -59,6 +59,15 @@ class PassworkAdapterProtocol(Protocol):
         tags: list[str] | None = None,
     ) -> list[dict[str, Any]]: ...
 
+    def list_vault_dedup_candidates(
+        self,
+        vault_id: str,
+        *,
+        hints: list[str] | None = None,
+    ) -> list[dict[str, Any]]: ...
+
+    def get_raw_item(self, item_id: str) -> dict[str, Any]: ...
+
     def get_metadata(self, item_id: str) -> dict[str, Any]: ...
 
     def resolve_placeholders(
@@ -201,7 +210,7 @@ def lookup_item_field(raw_item: dict[str, Any], field_spec: str) -> tuple[str, b
             raise ValueError(
                 f"Item '{raw_item.get('id')}' requires both login and password for basic_auth."
             )
-        token = base64.b64encode(f"{login}:{password}".encode("utf-8")).decode("ascii")
+        token = base64.b64encode(f"{login}:{password}".encode()).decode("ascii")
         return f"Basic {token}", True
 
     if field_spec == "url":
@@ -292,13 +301,13 @@ class PassworkAdapter:
         self._last_refresh = self._client.refresh_token
 
     @classmethod
-    def from_keystore(cls) -> "PassworkAdapter":
-        """Create an adapter using credentials stored in Windows Credential Manager."""
+    def from_keystore(cls) -> PassworkAdapter:
+        """Create an adapter using credentials stored in the OS keyring."""
         cfg = keystore.load_config()
         if cfg is None:
             raise RuntimeError(
-                "Passwork is not configured in Windows Credential Manager. "
-                "Use 'passwork_configure_connection' in Kilo Code or run 'passwork-broker setup'."
+                "Passwork is not configured in the OS keyring. "
+                "Call 'passwork_configure_connection' via mcp-ingest or run 'passwork-broker setup'."
             )
         return cls(cfg)
 
@@ -429,6 +438,74 @@ class PassworkAdapter:
         self._sync_rotated_tokens()
         return [sanitize_item_metadata(item, summary=True) for item in (items or [])]
 
+    def list_vault_dedup_candidates(
+        self,
+        vault_id: str,
+        *,
+        hints: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Internal: list lightweight item summaries inside target vault for duplicate detection.
+
+        Never decrypts passwords/customs and strictly scopes queries to ``vault_id``.
+        """
+        clean_vault = (vault_id or "").strip()
+        if not clean_vault:
+            return []
+
+        by_id: dict[str, dict[str, Any]] = {}
+
+        def _ingest(raw_list: list[dict[str, Any]] | None) -> int:
+            count = 0
+            for raw in raw_list or []:
+                if not isinstance(raw, dict):
+                    continue
+                item_id = str(raw.get("id") or "")
+                if not item_id:
+                    continue
+                item_vault = str(raw.get("vaultId") or raw.get("vault_id") or clean_vault)
+                if item_vault != clean_vault:
+                    continue
+                count += 1
+                if item_id not in by_id:
+                    by_id[item_id] = {
+                        "id": item_id,
+                        "name": str(raw.get("name") or ""),
+                        "vault_id": item_vault,
+                        "folder_id": raw.get("folderId") or raw.get("folder_id"),
+                        "url": str(raw.get("url") or ""),
+                        "tags": list(raw.get("tags") or []),
+                        "login": str(raw.get("login") or ""),
+                    }
+            return count
+
+        initial_count = 0
+        try:
+            initial_items = self._client.search_items(vault_ids=[clean_vault])
+            self._sync_rotated_tokens()
+            initial_count = _ingest(initial_items)
+        except (PassworkError, PassworkResponseError):
+            initial_count = 0
+
+        # Augment with targeted hints if empty-query search returned 0 or may be page-capped (20/25/50+)
+        if (initial_count == 0 or initial_count >= 20) and hints:
+            seen_hints: set[str] = set()
+            for raw_hint in hints:
+                hint = (raw_hint or "").strip()
+                key = hint.lower()
+                if len(hint) < 3 or key in seen_hints:
+                    continue
+                seen_hints.add(key)
+                try:
+                    extra = self._client.search_items(query=hint, vault_ids=[clean_vault])
+                    self._sync_rotated_tokens()
+                    _ingest(extra)
+                except (PassworkError, PassworkResponseError):
+                    pass
+                if len(seen_hints) >= 2:
+                    break
+
+        return list(by_id.values())
+
     def get_raw_item(self, item_id: str) -> dict[str, Any]:
         """Internal: fetch and decrypt a Passwork item. Never expose directly to MCP."""
         item = self._client.get_item(item_id)
@@ -557,9 +634,7 @@ class PassworkAdapter:
         if description is not None:
             payload["description"] = description
         if customs is not None:
-            normalized_customs = _normalize_customs(customs)
-            if normalized_customs:
-                payload["customs"] = normalized_customs
+            payload["customs"] = _normalize_customs(customs)
 
         self._client.update_item(item_id, payload)
         self._sync_rotated_tokens()
@@ -745,8 +820,23 @@ class PassworkAdapter:
                 "vault_count": len(vaults),
             }
         except (PassworkError, PassworkResponseError) as exc:
+            redactor = SecretRedactor()
+            for val in (
+                self._config.access_token,
+                self._config.refresh_token,
+                self._config.master_key,
+                self._last_access,
+                self._last_refresh,
+                getattr(self._client, "access_token", None),
+                getattr(self._client, "refresh_token", None),
+                getattr(self._client, "master_key", None),
+                getattr(self._client, "master_key_hash", None),
+                getattr(self._client, "user_private_key", None),
+            ):
+                if isinstance(val, str) and val:
+                    redactor.register(val)
             return {
                 "ok": False,
                 "host": self._config.host,
-                "error": str(exc),
+                "error": redactor.scrub(str(exc)),
             }

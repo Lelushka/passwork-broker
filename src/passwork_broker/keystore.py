@@ -1,4 +1,7 @@
-"""Windows Credential Manager (DPAPI) storage for Passwork connection credentials."""
+"""Cross-platform OS keyring storage for Passwork connection credentials.
+
+Uses Windows Credential Manager (DPAPI), macOS Keychain, or Linux Secret Service via ``keyring``.
+"""
 
 from __future__ import annotations
 
@@ -47,7 +50,7 @@ def _set_or_delete(key: str, value: str | None) -> None:
 
 
 def load_config() -> PassworkConfig | None:
-    """Load Passwork configuration from Windows Credential Manager."""
+    """Load Passwork configuration from the OS keyring."""
     host = _get(KEY_HOST)
     access_token = _get(KEY_ACCESS_TOKEN)
     if not host or not access_token:
@@ -61,7 +64,7 @@ def load_config() -> PassworkConfig | None:
 
 
 def save_config(cfg: PassworkConfig) -> None:
-    """Persist Passwork configuration into Windows Credential Manager."""
+    """Persist Passwork configuration into the OS keyring."""
     host = cfg.host.strip().rstrip("/")
     if not host:
         raise ValueError("Passwork host must not be empty")
@@ -75,7 +78,7 @@ def save_config(cfg: PassworkConfig) -> None:
 
 
 def update_tokens(access_token: str, refresh_token: str | None = None) -> None:
-    """Update rotated access/refresh tokens in Windows Credential Manager."""
+    """Update rotated access/refresh tokens in the OS keyring."""
     if access_token and access_token.strip():
         _set_or_delete(KEY_ACCESS_TOKEN, access_token)
     if refresh_token is not None:
@@ -83,7 +86,7 @@ def update_tokens(access_token: str, refresh_token: str | None = None) -> None:
 
 
 def clear_config() -> None:
-    """Remove all Passwork broker credentials from Windows Credential Manager."""
+    """Remove all Passwork broker credentials from the OS keyring."""
     for key in ALL_KEYS:
         try:
             keyring.delete_password(SERVICE_NAME, key)
