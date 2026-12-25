@@ -1,0 +1,49 @@
+name: "Bug Report"
+description: "Report a bug or unexpected behavior in passwork-broker"
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Security warning:** Never paste real Passwork tokens, passwords, master keys, or internal/corporate hostnames into public issues. Use synthetic dummy values and RFC 2606 domains (`example.com`).
+        > To report a security vulnerability, use [GitHub Security Advisories](https://github.com/Lelushka/passwork-broker/security/advisories/new).
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: "Affected component"
+      options:
+        - "mcp-blind"
+        - "mcp-ingest"
+        - "run-mcp"
+        - "proxy-mcp"
+        - "cli (setup / doctor)"
+        - "passwork_adapter"
+        - "redactor / guardrails"
+        - "Other"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: "What happened?"
+      description: "Clear description of the bug and what you expected instead."
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: "Steps to reproduce"
+      description: "Minimal steps or sanitized example payload using dummy values."
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: "Environment"
+      placeholder: "OS, Python version, passwork-broker version, MCP host"
+    validations:
+      required: true

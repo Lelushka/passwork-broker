@@ -1,16 +1,42 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "passwork-broker"
 version = "0.1.0"
-description = "Dual-MCP broker for Passwork 7.8.2: blind secret execution for cloud agents and local ingest for Kilo Code"
+description = "Dual-MCP credential broker for Passwork 7.8.2: blind secret execution and validated credential ingest for any MCP agent harness"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{name = "Lelushka"}]
 requires-python = ">=3.10"
+keywords = [
+    "passwork",
+    "mcp",
+    "model-context-protocol",
+    "secrets",
+    "credentials",
+    "ai-agent",
+    "security",
+    "broker",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Topic :: Software Development :: Libraries",
+]
 dependencies = [
-    "mcp>=1.2.0",
-    "passwork-python",
+    "mcp>=2.0.0",
+    "passwork-python>=0.2.0",
     "keyring>=25.0.0",
     "httpx>=0.27.0",
     "cryptography>=42.0.0",
@@ -21,6 +47,8 @@ dependencies = [
 dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23.0",
+    "ruff>=0.6.0",
+    "build>=1.2.0",
 ]
 
 [project.scripts]
@@ -29,11 +57,26 @@ passwork-broker = "passwork_broker.cli:main"
 [project.urls]
 Homepage = "https://github.com/Lelushka/passwork-broker"
 Repository = "https://github.com/Lelushka/passwork-broker"
+Issues = "https://github.com/Lelushka/passwork-broker/issues"
+Changelog = "https://github.com/Lelushka/passwork-broker/releases"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["passwork_broker", "tests"]

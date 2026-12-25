@@ -1,0 +1,27 @@
+name: "Feature Request"
+description: "Suggest an enhancement or new capability for passwork-broker"
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: "Problem or motivation"
+      description: "What workflow or security need does this address?"
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: "Proposed solution"
+      description: "Describe the expected CLI, MCP tool, or guardrail behavior."
+    validations:
+      required: true
+
+  - type: textarea
+    id: security
+    attributes:
+      label: "Security or token-budget considerations"
+      description: "Optional notes on zero-exposure guarantees, confirmation gates, or MCP schema size."
+    validations:
+      required: false
